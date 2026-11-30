@@ -614,11 +614,49 @@ fn is_resource_limit(err: &hdf5_reader::error::Error) -> bool {
     matches!(source, hdf5_reader::error::Error::ResourceLimit(_))
 }
 
+const SPARSE_HUGE_DATASET: &[u8] =
+    include_bytes!("../fuzz/corpus/fuzz_hdf5_open/sparse_huge_dataset.h5");
+
+/// Byte offset of the corpus file's dataspace dimensions: current dims
+/// [2415919114, 20] followed by max dims [10, 20].
+fn sparse_huge_dataset_dims_offset() -> usize {
+    let dims: Vec<u8> = [2_415_919_114u64, 20, 10, 20]
+        .iter()
+        .flat_map(|d| d.to_le_bytes())
+        .collect();
+    SPARSE_HUGE_DATASET
+        .windows(dims.len())
+        .position(|window| window == dims)
+        .expect("sparse_huge_dataset.h5 dataspace dimensions")
+}
+
+#[test]
+fn sparse_huge_dataset_past_its_max_dims_is_rejected() {
+    // Dimension 0 exceeds its stated maximum of 10, which libhdf5 refuses to
+    // open (issue #143).
+    let file = hdf5_reader::Hdf5File::from_bytes(SPARSE_HUGE_DATASET).unwrap();
+    let Err(err) = file.root_group().unwrap().datasets() else {
+        panic!("dataset with a dimension past its maximum was accepted");
+    };
+    let mut source = &err;
+    while let hdf5_reader::error::Error::Context { source: inner, .. } = source {
+        source = inner;
+    }
+    assert!(
+        matches!(source, hdf5_reader::error::Error::InvalidData(message)
+            if message.contains("dimension 0 size 2415919114 exceeds its maximum size 10")),
+        "{err}"
+    );
+}
+
 #[test]
 fn sparse_huge_dataset_read_respects_limit() {
-    let data = include_bytes!("../fuzz/corpus/fuzz_hdf5_open/sparse_huge_dataset.h5");
+    // Make dimension 0 unlimited so the huge sparse dataspace is valid.
+    let mut data = SPARSE_HUGE_DATASET.to_vec();
+    let max_dim0 = sparse_huge_dataset_dims_offset() + 16;
+    data[max_dim0..max_dim0 + 8].copy_from_slice(&u64::MAX.to_le_bytes());
     let options = hdf5_reader::OpenOptions::default().with_max_read_bytes(256 * 1024 * 1024);
-    let file = hdf5_reader::Hdf5File::from_bytes_with_options(data, options).unwrap();
+    let file = hdf5_reader::Hdf5File::from_vec_with_options(data, options).unwrap();
     let datasets = file.root_group().unwrap().datasets().unwrap();
     assert_eq!(datasets.len(), 1);
     let err = datasets[0].read_array::<f64>().unwrap_err();

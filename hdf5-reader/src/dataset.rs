@@ -888,6 +888,14 @@ impl Dataset {
         let layout =
             layout.ok_or_else(|| Error::InvalidData("dataset missing data layout".into()))?;
         let layout = normalize_layout(layout, &dataspace);
+        validate_storage_covers_dataspace(
+            &layout,
+            &dataspace,
+            &dt,
+            external_files.is_some(),
+            context.context.superblock.offset_size,
+            context.context.storage.len(),
+        )?;
         let attr_fill_value = attributes
             .iter()
             .find(|attr| {
@@ -1523,7 +1531,7 @@ impl Dataset {
 
     /// Size in bytes of one HDF5 variable-length reference in this file.
     pub fn vlen_reference_size(&self) -> usize {
-        4 + self.offset_size() as usize + 4
+        vlen_reference_size(self.offset_size())
     }
 
     /// Size in bytes of one logical raw element in this file.
@@ -3888,6 +3896,74 @@ fn normalize_layout(layout: DataLayout, dataspace: &DataspaceMessage) -> DataLay
     }
 }
 
+/// Size in bytes of one HDF5 variable-length reference: a 4-byte sequence
+/// length, a global heap collection address, and a 4-byte object index.
+fn vlen_reference_size(offset_size: u8) -> usize {
+    4 + usize::from(offset_size) + 4
+}
+
+/// Refuse a dataset whose allocated contiguous or compact storage cannot hold
+/// every element of its dataspace, as libhdf5 does when it opens a dataset.
+///
+/// Callers size buffers from [`Dataset::shape`], so a corrupt dataspace must
+/// not describe more elements than the file stores. Contiguous storage with
+/// an undefined address (never written, read as fill values) and external
+/// storage are exempt: their extent does not depend on bytes in this file.
+/// Chunked storage is bounded per chunk when chunks are read.
+fn validate_storage_covers_dataspace(
+    layout: &DataLayout,
+    dataspace: &DataspaceMessage,
+    datatype: &Datatype,
+    has_external_files: bool,
+    offset_size: u8,
+    file_len: u64,
+) -> Result<()> {
+    let required_bytes = || -> Result<u64> {
+        let element_size =
+            raw_element_size_for_datatype(datatype, vlen_reference_size(offset_size))?;
+        let element_size = u64::try_from(element_size).map_err(|_| {
+            Error::InvalidData("dataset element size exceeds u64 capacity".to_string())
+        })?;
+        checked_mul_u64(
+            dataspace.num_elements()?,
+            element_size,
+            "dataset storage size",
+        )
+    };
+
+    match layout {
+        DataLayout::Compact { data } => {
+            let required = required_bytes()?;
+            let stored = data.len() as u64;
+            if stored < required {
+                return Err(Error::InvalidData(format!(
+                    "compact storage has {stored} bytes, dataspace requires {required} bytes"
+                )));
+            }
+        }
+        DataLayout::Contiguous { address, size } => {
+            if has_external_files || Cursor::is_undefined_offset(*address, offset_size) {
+                return Ok(());
+            }
+            let required = required_bytes()?;
+            if *size < required {
+                return Err(Error::InvalidData(format!(
+                    "contiguous storage has {size} bytes, dataspace requires {required} bytes"
+                )));
+            }
+            let end = checked_add_u64(*address, required, "contiguous storage end")?;
+            if end > file_len {
+                return Err(Error::InvalidData(format!(
+                    "contiguous storage at {address:#x} needs {required} bytes, \
+                     past the end of the {file_len} byte file"
+                )));
+            }
+        }
+        DataLayout::Chunked { .. } => {}
+    }
+    Ok(())
+}
+
 fn raw_element_size_for_datatype(dtype: &Datatype, vlen_reference_size: usize) -> Result<usize> {
     match dtype {
         Datatype::String {
@@ -4602,6 +4678,80 @@ mod tests {
         assert_eq!(try_uninit_vec::<u64>(3).unwrap().len(), 3);
         assert_eq!(try_zeroed_bytes(5).unwrap(), vec![0u8; 5]);
     }
+
+    fn u16_dataspace(dims: &[u64]) -> DataspaceMessage {
+        DataspaceMessage {
+            rank: dims.len() as u8,
+            dims: dims.to_vec(),
+            max_dims: None,
+            dataspace_type: DataspaceType::Simple,
+        }
+    }
+
+    fn u16_datatype() -> Datatype {
+        Datatype::FixedPoint {
+            size: 2,
+            signed: false,
+            byte_order: ByteOrder::LittleEndian,
+        }
+    }
+
+    /// Check `layout` for a 3 x 4 u16 dataspace (24 bytes) in a 1000-byte file.
+    fn check_storage(layout: &DataLayout, has_external_files: bool) -> Result<()> {
+        validate_storage_covers_dataspace(
+            layout,
+            &u16_dataspace(&[3, 4]),
+            &u16_datatype(),
+            has_external_files,
+            8,
+            1000,
+        )
+    }
+
+    #[test]
+    fn compact_storage_must_cover_dataspace() {
+        let exact = DataLayout::Compact { data: vec![0; 24] };
+        assert!(check_storage(&exact, false).is_ok());
+        let short = DataLayout::Compact { data: vec![0; 23] };
+        let err = check_storage(&short, false).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("compact storage has 23 bytes, dataspace requires 24 bytes"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn contiguous_storage_must_cover_dataspace_within_file() {
+        let contiguous = |address, size| DataLayout::Contiguous { address, size };
+        // Ends exactly at the end of the file.
+        assert!(check_storage(&contiguous(976, 24), false).is_ok());
+        // One byte short, one byte past the end, and an address that wraps.
+        assert!(check_storage(&contiguous(0, 23), false).is_err());
+        assert!(check_storage(&contiguous(977, 24), false).is_err());
+        assert!(check_storage(&contiguous(u64::MAX - 8, 24), false).is_err());
+        // Unallocated and external storage do not live in this file.
+        assert!(check_storage(&contiguous(u64::MAX, 0), false).is_ok());
+        assert!(check_storage(&contiguous(0, 0), true).is_ok());
+    }
+
+    #[test]
+    fn empty_dataspace_needs_no_storage() {
+        let layout = DataLayout::Contiguous {
+            address: 0,
+            size: 0,
+        };
+        let result = validate_storage_covers_dataspace(
+            &layout,
+            &u16_dataspace(&[0, 4]),
+            &u16_datatype(),
+            false,
+            8,
+            0,
+        );
+        assert!(result.is_ok());
+    }
+
     use crate::superblock::Superblock;
     use std::collections::HashMap;
 

@@ -312,6 +312,12 @@ pub struct DatatypeMessage {
 /// Unlimited dimension sentinel value.
 pub const UNLIMITED: u64 = u64::MAX;
 
+/// Maximum number of dimensions in a dataspace (libhdf5's `H5S_MAX_RANK`).
+///
+/// libhdf5 refuses to decode a dataspace of higher rank, so files exceeding
+/// it are unreadable by every other HDF5 implementation.
+pub const MAX_RANK: usize = 32;
+
 /// HDF5 dataspace kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataspaceType {
@@ -330,6 +336,50 @@ pub struct DataspaceMessage {
 }
 
 impl DataspaceMessage {
+    /// Check the invariants libhdf5 enforces when it decodes a dataspace:
+    ///
+    /// - the rank is at most [`MAX_RANK`] and matches `dims` (and `max_dims`);
+    /// - scalar and null dataspaces have rank 0;
+    /// - no current dimension exceeds its maximum. An [`UNLIMITED`] maximum
+    ///   bounds nothing, as no `u64` exceeds it.
+    pub fn validate(&self) -> Result<()> {
+        let rank = usize::from(self.rank);
+        if rank > MAX_RANK {
+            return Err(Error::InvalidData(format!(
+                "dataspace rank {rank} exceeds the maximum rank of {MAX_RANK}"
+            )));
+        }
+        if self.dims.len() != rank {
+            return Err(Error::InvalidData(format!(
+                "dataspace rank {rank} does not match its {} dimensions",
+                self.dims.len()
+            )));
+        }
+        if self.dataspace_type != DataspaceType::Simple && rank != 0 {
+            return Err(Error::InvalidData(format!(
+                "{:?} dataspace has rank {rank}, expected 0",
+                self.dataspace_type
+            )));
+        }
+        let Some(max_dims) = &self.max_dims else {
+            return Ok(());
+        };
+        if max_dims.len() != rank {
+            return Err(Error::InvalidData(format!(
+                "dataspace rank {rank} does not match its {} maximum dimensions",
+                max_dims.len()
+            )));
+        }
+        for (axis, (&dim, &max_dim)) in self.dims.iter().zip(max_dims).enumerate() {
+            if dim > max_dim {
+                return Err(Error::InvalidData(format!(
+                    "dataspace dimension {axis} size {dim} exceeds its maximum size {max_dim}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Total number of elements in the dataspace.
     pub fn num_elements(&self) -> Result<u64> {
         if self.dims.is_empty() {
