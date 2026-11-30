@@ -33,7 +33,7 @@ pub use hdf5_core::{
     DataspaceMessage, DataspaceType, Datatype, EnumMember, FillTime, FillValueMessage,
     FilterDescription, FilterPipelineMessage, ReferenceType, StringEncoding, StringPadding,
     StringSize, VarLenKind, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_LZ4, FILTER_NBIT,
-    FILTER_SCALEOFFSET, FILTER_SHUFFLE, FILTER_SZIP, UNLIMITED,
+    FILTER_SCALEOFFSET, FILTER_SHUFFLE, FILTER_SZIP, MAX_RANK, UNLIMITED,
 };
 
 const HDF5_MAGIC: [u8; 8] = [0x89, b'H', b'D', b'F', 0x0d, 0x0a, 0x1a, 0x0a];
@@ -485,10 +485,11 @@ impl DatasetBuilder {
 
     pub fn validate(&self) -> Result<()> {
         validate_name(&self.name)?;
-        if self.shape.len() > u8::MAX as usize {
-            return Err(Error::InvalidDefinition(
-                "dataset rank exceeds HDF5 rank field capacity".into(),
-            ));
+        if self.shape.len() > MAX_RANK {
+            return Err(Error::InvalidDefinition(format!(
+                "dataset rank {} exceeds the HDF5 maximum rank of {MAX_RANK}",
+                self.shape.len()
+            )));
         }
         datatype_element_size(&self.datatype)?;
         if let Some(max_shape) = &self.max_shape {
@@ -2763,15 +2764,30 @@ fn encode_attribute_message(attribute: &PlannedAttribute, heap: HeapLayout<'_>) 
     Ok(bytes)
 }
 
+/// Encode a version 2 dataspace message, refusing any dataspace the reader
+/// (and libhdf5) would reject: see [`DataspaceMessage::validate`].
 fn encode_dataspace_message(shape: &[u64], max_shape: Option<&[u64]>) -> Result<Vec<u8>> {
-    if shape.len() > u8::MAX as usize {
-        return Err(Error::InvalidDefinition(
-            "dataset rank exceeds HDF5 rank field capacity".into(),
-        ));
+    if shape.len() > MAX_RANK {
+        return Err(Error::InvalidDefinition(format!(
+            "rank {} exceeds the HDF5 maximum rank of {MAX_RANK}",
+            shape.len()
+        )));
     }
+    let rank = shape.len() as u8;
+    DataspaceMessage {
+        rank,
+        dims: shape.to_vec(),
+        max_dims: max_shape.map(<[u64]>::to_vec),
+        dataspace_type: if shape.is_empty() {
+            DataspaceType::Scalar
+        } else {
+            DataspaceType::Simple
+        },
+    }
+    .validate()?;
     let mut bytes = Vec::new();
     bytes.push(2);
-    bytes.push(shape.len() as u8);
+    bytes.push(rank);
     bytes.push(if max_shape.is_some() { 0x01 } else { 0x00 });
     bytes.push(if shape.is_empty() { 0 } else { 1 });
     for &dim in shape {

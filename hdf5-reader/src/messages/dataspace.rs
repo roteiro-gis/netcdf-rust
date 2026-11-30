@@ -5,12 +5,16 @@
 
 use crate::error::{Error, Result};
 use crate::io::Cursor;
-pub use hdf5_core::{DataspaceMessage, DataspaceType, UNLIMITED};
+pub use hdf5_core::{DataspaceMessage, DataspaceType, MAX_RANK, UNLIMITED};
 
 /// Parse a dataspace message.
 ///
 /// `length_size` is needed for version 1 where dimensions are stored using
 /// the file-global length size.
+///
+/// The decoded message is checked with [`DataspaceMessage::validate`], so a
+/// dataspace libhdf5 would refuse (for instance a current dimension larger
+/// than its maximum) is rejected here rather than trusted by callers.
 pub fn parse(
     cursor: &mut Cursor<'_>,
     _offset_size: u8,
@@ -26,6 +30,7 @@ pub fn parse(
         v => Err(Error::UnsupportedDataspaceVersion(v)),
     }
     .and_then(|msg| {
+        msg.validate()?;
         // Advance past any remaining bytes in the message
         let consumed = (cursor.position() - start) as usize;
         if consumed < msg_size {
@@ -242,6 +247,102 @@ mod tests {
         let data = [0x03, 0x00, 0x00, 0x00];
         let mut cursor = Cursor::new(&data);
         assert!(parse(&mut cursor, 8, 8, data.len()).is_err());
+    }
+
+    /// Version 2 simple dataspace with 8-byte lengths and max dims present.
+    fn v2_with_max_dims(dims: &[u64], max_dims: &[u64]) -> Vec<u8> {
+        assert_eq!(dims.len(), max_dims.len());
+        let mut data = vec![
+            0x02,             // version
+            dims.len() as u8, // rank
+            0x01,             // flags = has max dims
+            0x01,             // type = simple
+        ];
+        for &d in dims.iter().chain(max_dims) {
+            data.extend_from_slice(&d.to_le_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn rejects_dim_larger_than_max_v1() {
+        // The shape from issue #143: dimension 1 is past its maximum of 5.
+        let mut data = vec![
+            0x01, // version
+            0x03, // rank
+            0x01, // flags (has max dims)
+            0x00, // reserved
+            0x00, 0x00, 0x00, 0x00, // reserved u32
+        ];
+        for &d in &[4u64, 297_633_323_860, 30, 4, 5, 30] {
+            data.extend_from_slice(&d.to_le_bytes());
+        }
+
+        let mut cursor = Cursor::new(&data);
+        let err = parse(&mut cursor, 8, 8, data.len()).unwrap_err();
+        assert!(matches!(err, Error::InvalidData(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("dimension 1 size 297633323860 exceeds its maximum size 5"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rejects_dim_larger_than_max_v2() {
+        let data = v2_with_max_dims(&[3, 11], &[3, 10]);
+        let mut cursor = Cursor::new(&data);
+        let err = parse(&mut cursor, 8, 8, data.len()).unwrap_err();
+        assert!(matches!(err, Error::InvalidData(_)), "{err:?}");
+    }
+
+    #[test]
+    fn accepts_dim_equal_to_max_and_unlimited_max() {
+        let data = v2_with_max_dims(&[10, u64::MAX - 1, 0], &[10, UNLIMITED, 0]);
+        let mut cursor = Cursor::new(&data);
+        let msg = parse(&mut cursor, 8, 8, data.len()).unwrap();
+        assert_eq!(msg.dims, vec![10, u64::MAX - 1, 0]);
+    }
+
+    #[test]
+    fn accepts_4_byte_unlimited_max() {
+        // With 4-byte lengths the unlimited sentinel is 0xffff_ffff, which
+        // no 4-byte current dimension can exceed.
+        let mut data = vec![0x02, 0x01, 0x01, 0x01];
+        data.extend_from_slice(&u32::MAX.to_le_bytes());
+        data.extend_from_slice(&u32::MAX.to_le_bytes());
+        let mut cursor = Cursor::new(&data);
+        let msg = parse(&mut cursor, 8, 4, data.len()).unwrap();
+        assert_eq!(msg.dims, vec![u64::from(u32::MAX)]);
+    }
+
+    #[test]
+    fn rank_at_max_rank_is_accepted() {
+        let dims = vec![1u64; MAX_RANK];
+        let data = v2_with_max_dims(&dims, &dims);
+        let mut cursor = Cursor::new(&data);
+        let msg = parse(&mut cursor, 8, 8, data.len()).unwrap();
+        assert_eq!(msg.dims.len(), MAX_RANK);
+    }
+
+    #[test]
+    fn rejects_rank_above_max_rank() {
+        let dims = vec![1u64; MAX_RANK + 1];
+        let data = v2_with_max_dims(&dims, &dims);
+        let mut cursor = Cursor::new(&data);
+        let err = parse(&mut cursor, 8, 8, data.len()).unwrap_err();
+        assert!(err.to_string().contains("maximum rank"), "{err}");
+    }
+
+    #[test]
+    fn rejects_scalar_and_null_with_nonzero_rank() {
+        for ds_type in [0x00u8, 0x02] {
+            let mut data = vec![0x02, 0x01, 0x00, ds_type];
+            data.extend_from_slice(&7u64.to_le_bytes());
+            let mut cursor = Cursor::new(&data);
+            let err = parse(&mut cursor, 8, 8, data.len()).unwrap_err();
+            assert!(err.to_string().contains("expected 0"), "{err}");
+        }
     }
 
     #[test]

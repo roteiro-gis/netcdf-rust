@@ -736,13 +736,19 @@ fn simple_contiguous_with_datatype_size(
     bytes[size_offset..size_offset + 4].copy_from_slice(&datatype_size.to_le_bytes());
 
     if huge_unwritten {
-        let mut dims = 4u64.to_le_bytes().to_vec();
-        dims.extend_from_slice(&5u64.to_le_bytes());
+        // Current dims [4, 5] followed by max dims [4, 5]; grow both so the
+        // dataspace stays valid (no dimension past its maximum).
+        let dims: Vec<u8> = [4u64, 5, 4, 5]
+            .iter()
+            .flat_map(|d| d.to_le_bytes())
+            .collect();
         let dims_offset = dataset_address
             + find_bytes(&bytes[dataset_address..], &dims).expect("dataspace dimensions");
         let side = 1u64 << 20;
-        bytes[dims_offset..dims_offset + 8].copy_from_slice(&side.to_le_bytes());
-        bytes[dims_offset + 8..dims_offset + 16].copy_from_slice(&side.to_le_bytes());
+        for axis in 0..4 {
+            let offset = dims_offset + axis * 8;
+            bytes[offset..offset + 8].copy_from_slice(&side.to_le_bytes());
+        }
         let storage_size_offset = dataset_address
             + find_bytes(&bytes[dataset_address..], &160u64.to_le_bytes())
                 .expect("contiguous storage size");
@@ -781,4 +787,126 @@ fn datatype_size_wider_than_supported_is_not_truncated() {
         err = *source;
     }
     assert!(matches!(err, Error::UnsupportedEncoding(_)), "{err}");
+}
+
+/// Byte offsets of the patchable fields in `simple_contiguous.h5`'s `/data`
+/// (4 x 5 f64, contiguous, 160 bytes, max dims [4, 5]).
+struct SimpleContiguousFields {
+    /// Current dims [4, 5] followed by max dims [4, 5], as u64s.
+    dims: usize,
+    /// Contiguous storage address (u64), immediately followed by its size.
+    storage_address: usize,
+    storage_size: usize,
+}
+
+fn simple_contiguous_fields(bytes: &[u8]) -> SimpleContiguousFields {
+    let dataset_address = usize::try_from(
+        Hdf5File::from_bytes(bytes)
+            .unwrap()
+            .dataset("/data")
+            .unwrap()
+            .address(),
+    )
+    .unwrap();
+    let header = &bytes[dataset_address..];
+    let dims: Vec<u8> = [4u64, 5, 4, 5]
+        .iter()
+        .flat_map(|d| d.to_le_bytes())
+        .collect();
+    let dims = dataset_address + find_bytes(header, &dims).expect("dataspace dimensions");
+    let storage_size =
+        dataset_address + find_bytes(header, &160u64.to_le_bytes()).expect("storage size");
+    SimpleContiguousFields {
+        dims,
+        storage_address: storage_size - 8,
+        storage_size,
+    }
+}
+
+fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
+    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+#[test]
+fn dataspace_dimension_past_its_maximum_is_rejected() {
+    // Issue #143: libhdf5 refuses "dataspace dim 1 size of 297633323860 is
+    // greater than maxdim size of 5"; trusting the shape led a caller into a
+    // 2.4 TB allocation over a few stored kilobytes.
+    let Some(mut bytes) = fixture_bytes("simple_contiguous.h5") else {
+        eprintln!("SKIPPED: fixture simple_contiguous.h5 not found");
+        return;
+    };
+    let fields = simple_contiguous_fields(&bytes);
+    put_u64(&mut bytes, fields.dims + 8, 297_633_323_860);
+
+    let file = Hdf5File::from_vec(bytes).unwrap();
+    let err = expect_err(file.dataset("/data"));
+    assert!(
+        error_chain_contains_invalid_data(
+            &err,
+            "dataspace dimension 1 size 297633323860 exceeds its maximum size 5"
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn contiguous_storage_smaller_than_dataspace_is_rejected() {
+    let Some(mut bytes) = fixture_bytes("simple_contiguous.h5") else {
+        eprintln!("SKIPPED: fixture simple_contiguous.h5 not found");
+        return;
+    };
+    let fields = simple_contiguous_fields(&bytes);
+    put_u64(&mut bytes, fields.storage_size, 159);
+
+    let file = Hdf5File::from_vec(bytes).unwrap();
+    let err = expect_err(file.dataset("/data"));
+    assert!(
+        error_chain_contains_invalid_data(
+            &err,
+            "contiguous storage has 159 bytes, dataspace requires 160 bytes"
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn contiguous_storage_past_end_of_file_is_rejected() {
+    // A consistent dataspace and storage size that the file cannot hold.
+    let Some(mut bytes) = fixture_bytes("simple_contiguous.h5") else {
+        eprintln!("SKIPPED: fixture simple_contiguous.h5 not found");
+        return;
+    };
+    let fields = simple_contiguous_fields(&bytes);
+    let rows = 1u64 << 30;
+    put_u64(&mut bytes, fields.dims, rows);
+    put_u64(&mut bytes, fields.dims + 16, rows);
+    put_u64(&mut bytes, fields.storage_size, rows * 5 * 8);
+
+    let file = Hdf5File::from_vec(bytes).unwrap();
+    let err = expect_err(file.dataset("/data"));
+    assert!(
+        error_chain_contains_invalid_data(&err, "past the end of the"),
+        "{err}"
+    );
+}
+
+#[test]
+fn unallocated_contiguous_dataset_may_exceed_file_size() {
+    // Never-written contiguous storage has an undefined address and reads as
+    // fill values, so its extent is independent of the file's size.
+    let Some(mut bytes) = fixture_bytes("simple_contiguous.h5") else {
+        eprintln!("SKIPPED: fixture simple_contiguous.h5 not found");
+        return;
+    };
+    let fields = simple_contiguous_fields(&bytes);
+    let rows = 1u64 << 30;
+    put_u64(&mut bytes, fields.dims, rows);
+    put_u64(&mut bytes, fields.dims + 16, rows);
+    put_u64(&mut bytes, fields.storage_address, u64::MAX);
+    put_u64(&mut bytes, fields.storage_size, rows * 5 * 8);
+
+    let file = Hdf5File::from_vec(bytes).unwrap();
+    let dataset = file.dataset("/data").unwrap();
+    assert_eq!(dataset.shape(), &[rows, 5]);
 }
