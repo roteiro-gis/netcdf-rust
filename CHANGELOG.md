@@ -6,6 +6,16 @@
 
 - write NetCDF-4 NC_CHAR attributes without an extra trailing NUL byte, and
   represent empty text with a null dataspace (#141)
+- reject HDF5 dataspaces that libhdf5 refuses to decode: a current dimension
+  larger than its non-unlimited maximum, a rank above 32 (`H5S_MAX_RANK`), or
+  a scalar/null dataspace with a nonzero rank (#143)
+- reject HDF5 datasets at open whose allocated contiguous or compact storage
+  is smaller than the dataspace requires, or whose contiguous storage extends
+  past the end of the file, so `Dataset::shape()` never describes more
+  elements than the file stores (#143)
+- hdf5-writer refuses datasets and attributes with a rank above 32, which
+  libhdf5 cannot read, and validates every dataspace it encodes with the same
+  checks as the reader; `MAX_RANK` is exported from hdf5-core and hdf5-writer
 
 ## 0.13.0 - 2026-11-11
 

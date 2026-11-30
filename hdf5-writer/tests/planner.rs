@@ -122,3 +122,27 @@ fn rejects_zero_sized_datatypes() {
         assert!(matches!(err, hdf5_writer::Error::InvalidDefinition(_)));
     }
 }
+
+#[test]
+fn dataset_rank_is_limited_to_hdf5_max_rank() {
+    let plan = Hdf5Builder::new()
+        .dataset(DatasetBuilder::typed::<u8>(
+            "at_limit",
+            vec![1; hdf5_writer::MAX_RANK],
+        ))
+        .into_plan();
+    assert!(plan.is_ok());
+
+    let err = Hdf5Builder::new()
+        .dataset(DatasetBuilder::typed::<u8>(
+            "past_limit",
+            vec![1; hdf5_writer::MAX_RANK + 1],
+        ))
+        .into_plan()
+        .unwrap_err();
+    assert!(
+        matches!(&err, hdf5_writer::Error::InvalidDefinition(message)
+            if message.contains("maximum rank of 32")),
+        "{err}"
+    );
+}
