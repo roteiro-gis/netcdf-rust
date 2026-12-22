@@ -1155,7 +1155,7 @@ impl FractalHeap {
                         }
                         // Determine how many rows the sub-indirect has.
                         let sub_rows = self.rows_for_block_size_checked(block_size)?;
-                        return self.find_direct_block_via_indirect(
+                        let mut location = self.find_direct_block_via_indirect(
                             block_address,
                             heap_offset - running_offset,
                             file_data,
@@ -1164,7 +1164,19 @@ impl FractalHeap {
                             sub_rows,
                             depth_remaining - 1,
                             visited,
-                        );
+                        )?;
+                        // The child reports its block offset relative to the
+                        // start of the child indirect block; shift it back to
+                        // the start of the heap.
+                        location.block_offset_in_heap = location
+                            .block_offset_in_heap
+                            .checked_add(running_offset)
+                            .ok_or_else(|| {
+                                Error::InvalidData(
+                                    "fractal heap direct block offset overflows u64".into(),
+                                )
+                            })?;
+                        return Ok(location);
                     }
                 }
                 running_offset = block_end;
@@ -1307,7 +1319,7 @@ impl FractalHeap {
                     }
 
                     let sub_rows = self.rows_for_block_size_checked(block_size)?;
-                    return self.find_direct_block_via_indirect_storage(
+                    let mut location = self.find_direct_block_via_indirect_storage(
                         block_address,
                         heap_offset - running_offset,
                         storage,
@@ -1316,7 +1328,19 @@ impl FractalHeap {
                         sub_rows,
                         depth_remaining - 1,
                         visited,
-                    );
+                    )?;
+                    // The child reports its block offset relative to the
+                    // start of the child indirect block; shift it back to
+                    // the start of the heap.
+                    location.block_offset_in_heap = location
+                        .block_offset_in_heap
+                        .checked_add(running_offset)
+                        .ok_or_else(|| {
+                            Error::InvalidData(
+                                "fractal heap direct block offset overflows u64".into(),
+                            )
+                        })?;
+                    return Ok(location);
                 }
                 running_offset = block_end;
             }
@@ -2022,5 +2046,99 @@ mod tests {
             })
             .count();
         assert_eq!(direct_block_reads, 1);
+    }
+
+    /// Build a heap whose root indirect block reaches a direct block through a
+    /// child indirect block, and return the heap plus the expected data of the
+    /// single managed object stored at the end of the table.
+    fn heap_with_child_indirect_block(obj_data: &[u8]) -> (FractalHeap, Vec<u8>, Vec<u8>, u64) {
+        let mut heap = base_heap();
+        let offset_size = 8u8;
+        let obj_offset_in_block = heap.direct_block_header_size(offset_size) as u64;
+
+        // The doubling table of the root indirect block (table_width = 4,
+        // starting_block_size = 256, max_direct_block_size = 4096):
+        // rows 0..=5 hold direct entries, row 6 holds child indirect entries.
+        // Row 6 starts at heap offset 32768 and has 8192-byte blocks.
+        let root_address = 0u64;
+        let root_rows = 7u16;
+        let child_address = 512u64;
+        let direct_block_address = 4096u64;
+
+        // Child indirect block for an 8192-byte block: rows 0..=3 are direct,
+        // so the direct block in row 3, column 1 starts at child offset 5120.
+        let child_running_offset = 5120u64;
+        let child_entry_index = 3 * 4 + 1;
+        let child_block_size = 1024usize;
+
+        let direct_block = direct_block_with_object(&heap, child_block_size, obj_data);
+
+        // Root indirect block: header(15) + 24 direct entries(8 bytes each) +
+        // 4 child indirect entries(8 bytes each).
+        let iblock_header_size = 4 + 1 + offset_size as usize + 2;
+        let direct_entry_size = offset_size as usize;
+        let direct_count = 24usize;
+        let mut root =
+            vec![
+                0u8;
+                iblock_header_size + direct_count * direct_entry_size + 4 * offset_size as usize
+            ];
+        root[0..4].copy_from_slice(b"FHIB");
+        root[4] = 0;
+        // Entry 24 (row 6, column 0) is the first child indirect entry.
+        let root_child_entry = iblock_header_size + direct_count * direct_entry_size;
+        root[root_child_entry..root_child_entry + 8].copy_from_slice(&child_address.to_le_bytes());
+
+        // Child indirect block: header(15) + 16 direct entries (8 bytes each).
+        let mut child = vec![0u8; iblock_header_size + 16 * direct_entry_size];
+        child[0..4].copy_from_slice(b"FHIB");
+        child[4] = 0;
+        let child_entry_pos = iblock_header_size + child_entry_index * direct_entry_size;
+        child[child_entry_pos..child_entry_pos + 8]
+            .copy_from_slice(&direct_block_address.to_le_bytes());
+
+        let mut file_data = vec![0u8; 8192];
+        file_data[root_address as usize..root_address as usize + root.len()].copy_from_slice(&root);
+        file_data[child_address as usize..child_address as usize + child.len()]
+            .copy_from_slice(&child);
+        file_data
+            [direct_block_address as usize..direct_block_address as usize + direct_block.len()]
+            .copy_from_slice(&direct_block);
+
+        heap.root_block_address = root_address;
+        heap.current_rows_in_root_indirect = root_rows;
+
+        let object_heap_offset = 32768 + child_running_offset + obj_offset_in_block;
+        let mut heap_id = vec![0x00];
+        heap_id.extend_from_slice(&(object_heap_offset as u16).to_le_bytes());
+        heap_id.push(obj_data.len() as u8);
+
+        (heap, file_data, heap_id, object_heap_offset)
+    }
+
+    #[test]
+    fn get_managed_object_from_child_indirect_block() {
+        let obj_data = b"object in child indirect block";
+        let (heap, file_data, heap_id, object_heap_offset) =
+            heap_with_child_indirect_block(obj_data);
+
+        let location = heap
+            .find_direct_block(object_heap_offset, &file_data, 8, 8)
+            .unwrap();
+        assert_eq!(location.block_offset_in_heap, 32768 + 5120);
+        assert_eq!(location.block_size, 1024);
+
+        let result = heap.get_object(&heap_id, &file_data, 8, 8).unwrap();
+        assert_eq!(result, obj_data);
+    }
+
+    #[test]
+    fn get_managed_object_from_child_indirect_block_storage() {
+        let obj_data = b"object in child indirect block";
+        let (heap, file_data, heap_id, _) = heap_with_child_indirect_block(obj_data);
+        let storage = crate::storage::BytesStorage::new(file_data);
+
+        let result = heap.get_object_storage(&heap_id, &storage, 8, 8).unwrap();
+        assert_eq!(result, obj_data);
     }
 }
