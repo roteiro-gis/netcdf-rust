@@ -1973,7 +1973,10 @@ impl Dataset {
             )?;
         }
 
-        if full_chunk_coverage && dst.len() <= HOT_FULL_DATASET_CACHE_MAX_BYTES {
+        if full_chunk_coverage
+            && self.chunk_cache.capacity_bytes() != 0
+            && dst.len() <= HOT_FULL_DATASET_CACHE_MAX_BYTES
+        {
             let _ = self.full_dataset_bytes.set(Arc::new(dst.to_vec()));
         }
 
@@ -5267,5 +5270,45 @@ mod tests {
             validate_chunk_grid_coverage(&mut entries, &shape, &chunk_shape, &[0, 0], &[1, 1])
                 .unwrap_err();
         assert!(matches!(err, Error::InvalidData(_)));
+    }
+
+    #[test]
+    fn zero_chunk_cache_does_not_keep_a_full_dataset_copy() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("testdata/hdf5/row_column_gather.h5");
+        if !path.exists() {
+            return;
+        }
+
+        let open = |chunk_cache_bytes| {
+            crate::Hdf5File::open_with_options(
+                &path,
+                crate::OpenOptions {
+                    chunk_cache_bytes,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+
+        // With the chunk cache disabled, reading the whole chunked dataset
+        // must not populate the optional full-dataset copy.
+        let file = open(0);
+        let dataset = file.dataset("bei4filtered").unwrap();
+        let raw = dataset.read_raw_bytes().unwrap();
+        assert!(!raw.is_empty());
+        assert!(
+            dataset.full_dataset_bytes.get().is_none(),
+            "chunk_cache_bytes = 0 must not keep a copy of the dataset"
+        );
+
+        // With the default chunk cache the copy is kept and serves the next read.
+        let file = open(crate::DEFAULT_CHUNK_CACHE_BYTES);
+        let dataset = file.dataset("bei4filtered").unwrap();
+        let cached_raw = dataset.read_raw_bytes().unwrap();
+        assert_eq!(cached_raw, raw);
+        assert!(dataset.full_dataset_bytes.get().is_some());
     }
 }
