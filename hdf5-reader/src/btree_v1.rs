@@ -9,11 +9,10 @@
 //! type 0 or raw data chunk addresses for type 1. Internal nodes point to
 //! child B-tree nodes.
 
-use std::collections::HashSet;
-
 use crate::chunk_index::ChunkSet;
 use crate::error::{Error, Result};
 use crate::io::Cursor;
+use crate::node_ranges::NodeRanges;
 use crate::storage::Storage;
 
 /// Signature bytes for a v1 B-tree node: ASCII `TREE`.
@@ -186,7 +185,7 @@ pub fn collect_btree_v1_leaves(
     chunk_bounds: Option<(&[u64], &[u64])>,
 ) -> Result<Vec<(BTreeV1Key, u64)>> {
     let mut results = Vec::new();
-    let mut visited = HashSet::new();
+    let mut visited = NodeRanges::default();
     collect_recursive(
         BTreeV1CollectContext {
             data,
@@ -214,9 +213,7 @@ pub fn collect_btree_v1_leaves_storage(
     chunk_dims: &[u32],
     chunk_bounds: Option<(&[u64], &[u64])>,
 ) -> Result<Vec<(BTreeV1Key, u64)>> {
-    let mut results = Vec::new();
-    let mut visited = HashSet::new();
-    collect_recursive_storage(
+    collect_storage(
         BTreeV1CollectContextStorage {
             storage,
             offset_size,
@@ -225,13 +222,35 @@ pub fn collect_btree_v1_leaves_storage(
             chunk_dims,
             chunk_bounds,
             chunk_set: None,
+            max_entries: None,
         },
         root_address,
-        MAX_BTREE_V1_RECURSION_DEPTH,
-        &mut visited,
-        &mut results,
-    )?;
-    Ok(results)
+        &mut NodeRanges::default(),
+    )
+}
+
+pub(crate) fn collect_btree_v1_group_leaves_storage(
+    storage: &dyn Storage,
+    root_address: u64,
+    offset_size: u8,
+    length_size: u8,
+    max_entries: Option<u32>,
+    visited: &mut NodeRanges,
+) -> Result<Vec<(BTreeV1Key, u64)>> {
+    collect_storage(
+        BTreeV1CollectContextStorage {
+            storage,
+            offset_size,
+            length_size,
+            ndims: None,
+            chunk_dims: &[],
+            chunk_bounds: None,
+            chunk_set: None,
+            max_entries,
+        },
+        root_address,
+        visited,
+    )
 }
 
 /// Walk a v1 chunk B-tree from random-access storage and collect the leaf
@@ -247,9 +266,7 @@ pub(crate) fn collect_btree_v1_chunk_leaves_in_set_storage(
     chunk_dims: &[u32],
     set: &ChunkSet,
 ) -> Result<Vec<(BTreeV1Key, u64)>> {
-    let mut results = Vec::new();
-    let mut visited = HashSet::new();
-    collect_recursive_storage(
+    collect_storage(
         BTreeV1CollectContextStorage {
             storage,
             offset_size,
@@ -258,10 +275,24 @@ pub(crate) fn collect_btree_v1_chunk_leaves_in_set_storage(
             chunk_dims,
             chunk_bounds: None,
             chunk_set: Some(set),
+            max_entries: None,
         },
         root_address,
+        &mut NodeRanges::default(),
+    )
+}
+
+fn collect_storage(
+    context: BTreeV1CollectContextStorage<'_>,
+    root_address: u64,
+    visited: &mut NodeRanges,
+) -> Result<Vec<(BTreeV1Key, u64)>> {
+    let mut results = Vec::new();
+    collect_recursive_storage(
+        context,
+        root_address,
         MAX_BTREE_V1_RECURSION_DEPTH,
-        &mut visited,
+        visited,
         &mut results,
     )?;
     Ok(results)
@@ -286,6 +317,7 @@ struct BTreeV1CollectContextStorage<'a> {
     chunk_dims: &'a [u32],
     chunk_bounds: Option<(&'a [u64], &'a [u64])>,
     chunk_set: Option<&'a ChunkSet>,
+    max_entries: Option<u32>,
 }
 
 /// Recursive helper for tree traversal.
@@ -293,7 +325,7 @@ fn collect_recursive(
     context: BTreeV1CollectContext<'_>,
     address: u64,
     depth_remaining: usize,
-    visited: &mut HashSet<u64>,
+    visited: &mut NodeRanges,
     results: &mut Vec<(BTreeV1Key, u64)>,
 ) -> Result<()> {
     if Cursor::is_undefined_offset(address, context.offset_size) {
@@ -304,19 +336,22 @@ fn collect_recursive(
             "B-tree v1 traversal exceeded recursion limit".into(),
         ));
     }
-    if !visited.insert(address) {
-        return Err(Error::InvalidData(format!(
-            "B-tree v1 traversal revisits node at offset {address:#x}"
-        )));
-    }
-
-    if address as usize >= context.data.len() {
+    if address >= context.data.len() as u64 {
         return Err(Error::OffsetOutOfBounds(address));
     }
 
     let mut cursor = Cursor::new(context.data);
     cursor.set_position(address);
-
+    let node_len = node_len(
+        &cursor,
+        context.offset_size,
+        context.length_size,
+        context.ndims,
+        None,
+    )?;
+    visited.insert(address, node_len as u64, "B-tree v1")?;
+    // Check the full range before parsing and allocating the keys and children.
+    cursor.peek_bytes(node_len)?;
     let node = BTreeV1Node::parse(
         &mut cursor,
         context.offset_size,
@@ -361,7 +396,7 @@ fn collect_recursive_storage(
     context: BTreeV1CollectContextStorage<'_>,
     address: u64,
     depth_remaining: usize,
-    visited: &mut HashSet<u64>,
+    visited: &mut NodeRanges,
     results: &mut Vec<(BTreeV1Key, u64)>,
 ) -> Result<()> {
     if Cursor::is_undefined_offset(address, context.offset_size) {
@@ -372,45 +407,15 @@ fn collect_recursive_storage(
             "B-tree v1 traversal exceeded recursion limit".into(),
         ));
     }
-    if !visited.insert(address) {
-        return Err(Error::InvalidData(format!(
-            "B-tree v1 traversal revisits node at offset {address:#x}"
-        )));
-    }
-
-    let header_len = 4 + 1 + 1 + 2 + 2 * usize::from(context.offset_size);
-    let header = context.storage.read_range(address, header_len)?;
-    let mut header_cursor = Cursor::new(header.as_ref());
-    let sig = header_cursor.read_bytes(4)?;
-    if sig != BTREE_V1_SIGNATURE {
-        return Err(Error::InvalidBTreeSignature);
-    }
-
-    let node_type = header_cursor.read_u8()?;
-    let _level = header_cursor.read_u8()?;
-    let entries_used = header_cursor.read_u16_le()?;
-    let key_size = match node_type {
-        0 => usize::from(context.length_size),
-        1 => {
-            let ndims = context.ndims.ok_or_else(|| {
-                Error::InvalidData("ndims required for raw data chunk B-tree keys".into())
-            })?;
-            // chunk_size (4) + filter_mask (4), then (ndims + 1) dimension
-            // offsets at a fixed 8 bytes each — NOT size_of_offsets (HDF5 spec).
-            8 + (usize::try_from(ndims).map_err(|_| {
-                Error::InvalidData("B-tree v1 ndims exceeds platform usize capacity".into())
-            })? + 1)
-                * 8
-        }
-        _ => {
-            return Err(Error::InvalidData(format!(
-                "unknown v1 B-tree node type: {node_type}"
-            )));
-        }
-    };
-    let node_len = header_len
-        + (usize::from(entries_used) + 1) * key_size
-        + usize::from(entries_used) * usize::from(context.offset_size);
+    let prefix = context.storage.read_range(address, 8)?;
+    let node_len = node_len(
+        &Cursor::new(prefix.as_ref()),
+        context.offset_size,
+        context.length_size,
+        context.ndims,
+        context.max_entries,
+    )?;
+    visited.insert(address, node_len as u64, "B-tree v1")?;
     let node_bytes = context.storage.read_range(address, node_len)?;
     let mut cursor = Cursor::new(node_bytes.as_ref());
     let node = BTreeV1Node::parse(
@@ -462,6 +467,54 @@ fn collect_recursive_storage(
         }
     }
 
+    Ok(())
+}
+
+fn node_len(
+    cursor: &Cursor<'_>,
+    offset_size: u8,
+    length_size: u8,
+    ndims: Option<u32>,
+    max_entries: Option<u32>,
+) -> Result<usize> {
+    let mut prefix = Cursor::new(cursor.peek_bytes(8)?);
+    if prefix.read_bytes(4)? != BTREE_V1_SIGNATURE {
+        return Err(Error::InvalidBTreeSignature);
+    }
+    let node_type = prefix.read_u8()?;
+    prefix.skip(1)?; // level
+    let entries = prefix.read_u16_le()?;
+    if let Some(max_entries) = max_entries {
+        validate_entry_count("B-tree v1", entries, max_entries)?;
+    }
+    let key_size = match node_type {
+        0 => u64::from(length_size),
+        1 => {
+            let ndims = ndims.ok_or_else(|| {
+                Error::InvalidData("ndims required for raw data chunk B-tree keys".into())
+            })?;
+            // Chunk size and filter mask, then (ndims + 1) fixed-width offsets.
+            8 + (u64::from(ndims) + 1) * 8
+        }
+        _ => {
+            return Err(Error::InvalidData(format!(
+                "unknown v1 B-tree node type: {node_type}"
+            )));
+        }
+    };
+    let entries = u64::from(entries);
+    let offset_size = u64::from(offset_size);
+    let len = 8 + 2 * offset_size + (entries + 1) * key_size + entries * offset_size;
+    usize::try_from(len)
+        .map_err(|_| Error::InvalidData("B-tree v1 node size exceeds usize capacity".into()))
+}
+
+pub(crate) fn validate_entry_count(kind: &str, entries: u16, max_entries: u32) -> Result<()> {
+    if u32::from(entries) > max_entries {
+        return Err(Error::InvalidData(format!(
+            "{kind} node has {entries} entries, maximum is {max_entries} (2K)"
+        )));
+    }
     Ok(())
 }
 
@@ -711,6 +764,34 @@ mod tests {
         }
         assert_eq!(results[0].1, 0x100);
         assert_eq!(results[1].1, 0x200);
+    }
+
+    #[test]
+    fn group_walk_uses_the_configured_entry_limit() {
+        let node = build_group_node(
+            0,
+            4,
+            u64::MAX,
+            u64::MAX,
+            &[0, 1, 2, 3, 4],
+            &[128, 160, 192, 224],
+            8,
+            8,
+        );
+        let storage = crate::storage::BytesStorage::new(node);
+        let read = |max_entries| {
+            collect_btree_v1_group_leaves_storage(
+                &storage,
+                0,
+                8,
+                8,
+                Some(max_entries),
+                &mut NodeRanges::default(),
+            )
+        };
+        assert_eq!(read(4).unwrap().len(), 4);
+        let err = read(2).unwrap_err();
+        assert!(matches!(err, Error::InvalidData(s) if s.contains("maximum is 2")));
     }
 
     #[test]

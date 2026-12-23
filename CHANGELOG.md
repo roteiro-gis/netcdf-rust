@@ -16,6 +16,8 @@
 - hdf5-writer refuses datasets and attributes with a rank above 32, which
   libhdf5 cannot read, and validates every dataspace it encodes with the same
   checks as the reader; `MAX_RANK` is exported from hdf5-core and hdf5-writer
+- reject overlapping HDF5 B-tree nodes and repeated or overlapping group symbol
+  table nodes, and enforce group entry limits from v0/v1 superblocks (#146)
 
 ## 0.13.0 - 2026-11-11
 

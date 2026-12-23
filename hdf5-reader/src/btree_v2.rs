@@ -8,12 +8,11 @@
 //! This module provides the header parse, record types, and a traversal
 //! function that collects all records from a tree.
 
-use std::collections::HashSet;
-
 use crate::checksum::jenkins_lookup3;
 use crate::chunk_index::ChunkQuery;
 use crate::error::{Error, Result};
 use crate::io::Cursor;
+use crate::node_ranges::NodeRanges;
 use crate::storage::Storage;
 
 // ---------------------------------------------------------------------------
@@ -543,19 +542,17 @@ fn child_may_match_link_name_hash(
     lower_matches && upper_matches
 }
 
-fn validate_btree_v2_depth(depth: u16) -> Result<()> {
-    if depth > MAX_BTREE_V2_DEPTH {
+fn validate_btree_v2_header(header: &BTreeV2Header) -> Result<()> {
+    if header.depth > MAX_BTREE_V2_DEPTH {
         return Err(Error::InvalidData(format!(
-            "B-tree v2 depth {depth} exceeds traversal limit {MAX_BTREE_V2_DEPTH}"
+            "B-tree v2 depth {} exceeds traversal limit {MAX_BTREE_V2_DEPTH}",
+            header.depth
         )));
     }
-    Ok(())
-}
-
-fn enter_btree_v2_node(visited: &mut HashSet<u64>, address: u64) -> Result<()> {
-    if !visited.insert(address) {
+    if header.node_size < 10 || header.record_size == 0 {
         return Err(Error::InvalidData(format!(
-            "B-tree v2 traversal revisits node at offset {address:#x}"
+            "invalid B-tree v2 node size {} or record size {}",
+            header.node_size, header.record_size
         )));
     }
     Ok(())
@@ -592,6 +589,15 @@ fn max_internal_records(node_size: u32, record_size: u16, pointer_size: u64) -> 
         return 0;
     }
     (u64::from(node_size) - reserved) / (u64::from(record_size) + pointer_size)
+}
+
+fn validate_record_count(num_records: u16, max_records: u64) -> Result<()> {
+    if u64::from(num_records) > max_records {
+        return Err(Error::InvalidData(format!(
+            "B-tree v2 node has {num_records} records, maximum is {max_records}"
+        )));
+    }
+    Ok(())
 }
 
 /// Widths of the two record counts stored beside each child pointer of an
@@ -701,6 +707,10 @@ fn parse_leaf_node(
     records: &mut Vec<BTreeV2Record>,
 ) -> Result<()> {
     let start = cursor.position();
+    validate_record_count(
+        num_records,
+        max_leaf_records(header.node_size, header.record_size),
+    )?;
 
     let sig = cursor.read_bytes(4)?;
     if sig != BTLF_SIGNATURE {
@@ -764,7 +774,7 @@ fn parse_internal_node(
     num_records: u16,
     depth: u16,
     heap_id_len: usize,
-    visited: &mut HashSet<u64>,
+    visited: &mut NodeRanges,
     records: &mut Vec<BTreeV2Record>,
 ) -> Result<()> {
     if depth == 0 {
@@ -772,7 +782,7 @@ fn parse_internal_node(
             "B-tree v2 internal node traversal reached depth zero".into(),
         ));
     }
-    enter_btree_v2_node(visited, address)?;
+    visited.insert(address, u64::from(header.node_size), "B-tree v2")?;
 
     let mut cursor = Cursor::new(data);
     cursor.set_position(address);
@@ -800,6 +810,11 @@ fn parse_internal_node(
     }
 
     let (nrec_bytes, total_nrec_bytes) = child_count_sizes(header, offset_size, depth);
+    let pointer_size = u64::from(offset_size) + (nrec_bytes + total_nrec_bytes) as u64;
+    validate_record_count(
+        num_records,
+        max_internal_records(header.node_size, header.record_size, pointer_size),
+    )?;
 
     // Read records and child pointers interleaved:
     // child[0], record[0], child[1], record[1], ..., record[n-1], child[n]
@@ -868,7 +883,7 @@ fn parse_internal_node(
         {
             let child_nrec = child_nrecords[i];
             if child_depth == 0 {
-                enter_btree_v2_node(visited, child_addr)?;
+                visited.insert(child_addr, u64::from(header.node_size), "B-tree v2")?;
                 let mut child_cursor = Cursor::new(data);
                 child_cursor.set_position(child_addr);
                 parse_leaf_node(
@@ -917,7 +932,7 @@ fn parse_internal_node(
     {
         let child_nrec = child_nrecords[final_child_index];
         if child_depth == 0 {
-            enter_btree_v2_node(visited, final_child_addr)?;
+            visited.insert(final_child_addr, u64::from(header.node_size), "B-tree v2")?;
             let mut child_cursor = Cursor::new(data);
             child_cursor.set_position(final_child_addr);
             parse_leaf_node(
@@ -1006,17 +1021,21 @@ fn collect_btree_v2_records_with_link_hash(
     if header.total_records == 0 || header.num_records_in_root == 0 {
         return Ok(Vec::new());
     }
-    validate_btree_v2_depth(header.depth)?;
+    validate_btree_v2_header(header)?;
 
     // Determine heap_id_len from the record_size and btree_type.
     let heap_id_len = compute_heap_id_len(header);
 
     let mut records = Vec::new();
-    let mut visited = HashSet::new();
+    let mut visited = NodeRanges::default();
 
     if header.depth == 0 {
         // Root is a leaf node.
-        enter_btree_v2_node(&mut visited, header.root_node_address)?;
+        visited.insert(
+            header.root_node_address,
+            u64::from(header.node_size),
+            "B-tree v2",
+        )?;
         let mut cursor = Cursor::new(data);
         cursor.set_position(header.root_node_address);
         parse_leaf_node(
@@ -1142,14 +1161,18 @@ fn collect_btree_v2_records_storage_with_link_hash(
     if header.total_records == 0 || header.num_records_in_root == 0 {
         return Ok(Vec::new());
     }
-    validate_btree_v2_depth(header.depth)?;
+    validate_btree_v2_header(header)?;
 
     let heap_id_len = compute_heap_id_len(header);
     let mut records = Vec::new();
-    let mut visited = HashSet::new();
+    let mut visited = NodeRanges::default();
 
     if header.depth == 0 {
-        enter_btree_v2_node(&mut visited, header.root_node_address)?;
+        visited.insert(
+            header.root_node_address,
+            u64::from(header.node_size),
+            "B-tree v2",
+        )?;
         parse_leaf_node_storage(
             storage,
             header.root_node_address,
@@ -1255,7 +1278,7 @@ fn parse_internal_node_storage(
     num_records: u16,
     depth: u16,
     heap_id_len: usize,
-    visited: &mut HashSet<u64>,
+    visited: &mut NodeRanges,
     records: &mut Vec<BTreeV2Record>,
 ) -> Result<()> {
     if depth == 0 {
@@ -1263,7 +1286,7 @@ fn parse_internal_node_storage(
             "B-tree v2 internal node traversal reached depth zero".into(),
         ));
     }
-    enter_btree_v2_node(visited, address)?;
+    visited.insert(address, u64::from(header.node_size), "B-tree v2")?;
 
     let node_len = usize::try_from(header.node_size).map_err(|_| {
         Error::InvalidData("B-tree v2 node size exceeds platform usize capacity".into())
@@ -1293,6 +1316,11 @@ fn parse_internal_node_storage(
     }
 
     let (nrec_bytes, total_nrec_bytes) = child_count_sizes(header, offset_size, depth);
+    let pointer_size = u64::from(offset_size) + (nrec_bytes + total_nrec_bytes) as u64;
+    validate_record_count(
+        num_records,
+        max_internal_records(header.node_size, header.record_size, pointer_size),
+    )?;
 
     let mut node_records = Vec::with_capacity(num_records as usize);
     for _ in 0..num_records {
@@ -1340,7 +1368,7 @@ fn parse_internal_node_storage(
         {
             let child_nrec = child_nrecords[i];
             if child_depth == 0 {
-                enter_btree_v2_node(visited, child_addr)?;
+                visited.insert(child_addr, u64::from(header.node_size), "B-tree v2")?;
                 parse_leaf_node_storage(
                     storage,
                     child_addr,
@@ -1388,7 +1416,7 @@ fn parse_internal_node_storage(
     {
         let child_nrec = child_nrecords[final_child_index];
         if child_depth == 0 {
-            enter_btree_v2_node(visited, final_child_addr)?;
+            visited.insert(final_child_addr, u64::from(header.node_size), "B-tree v2")?;
             parse_leaf_node_storage(
                 storage,
                 final_child_addr,
