@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.13.1 - 2026-12-22
+
 ### Fixed
 
 - write NetCDF-4 NC_CHAR attributes without an extra trailing NUL byte, and
@@ -18,6 +20,15 @@
   checks as the reader; `MAX_RANK` is exported from hdf5-core and hdf5-writer
 - reject overlapping HDF5 B-tree nodes and repeated or overlapping group symbol
   table nodes, and enforce group entry limits from v0/v1 superblocks (#146)
+- read fractal heap objects stored in direct blocks under child indirect
+  blocks, which previously failed with an unexpected end of data (#145)
+- keep no full-dataset copy of chunked reads when `chunk_cache_bytes` is 0, as
+  documented (#147)
+
+### Changed
+
+- update libz-sys to 1.1.33 (RUSTSEC-2026-0544) and serde_json to 1.0.157
+  (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659) in `Cargo.lock`
 
 ## 0.13.0 - 2026-11-11
 
