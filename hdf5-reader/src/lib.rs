@@ -14,6 +14,7 @@ pub mod fixed_array;
 pub mod fractal_heap;
 pub mod global_heap;
 pub mod local_heap;
+mod node_ranges;
 pub mod shared_message_table;
 pub mod symbol_table;
 

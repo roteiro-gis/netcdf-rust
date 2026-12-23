@@ -19,6 +19,7 @@ use crate::messages::link::{self, LinkMessage, LinkTarget};
 use crate::messages::link_info::LinkInfoMessage;
 use crate::messages::symbol_table_msg::SymbolTableMessage;
 use crate::messages::HdfMessage;
+use crate::node_ranges::NodeRanges;
 use crate::storage::Storage;
 use crate::FileContext;
 
@@ -588,21 +589,26 @@ impl Group {
             self.length_size(),
         )?;
 
-        let leaves = btree_v1::collect_btree_v1_leaves_storage(
+        let superblock = &self.context.superblock;
+        let has_group_k = superblock.version <= 1;
+        let max_tree_entries =
+            has_group_k.then_some(2 * u32::from(superblock.group_internal_node_k));
+        let max_symbols = has_group_k.then_some(2 * u32::from(superblock.group_leaf_node_k));
+        // The tree and its symbol tables occupy distinct ranges in the file.
+        let mut visited = NodeRanges::default();
+        let leaves = btree_v1::collect_btree_v1_group_leaves_storage(
             self.context.storage.as_ref(),
             st.btree_address,
             self.offset_size(),
             self.length_size(),
-            None,
-            &[],
-            None,
+            max_tree_entries,
+            &mut visited,
         )?;
 
         let mut heap_bytes = None;
         let mut children = Vec::new();
-        for (_key, snod_address) in &leaves {
-            let header_len = 8 + 2 * usize::from(self.offset_size());
-            let prefix = self.context.read_range(*snod_address, header_len)?;
+        for (_key, snod_address) in leaves {
+            let prefix = self.context.read_range(snod_address, 8)?;
             let mut prefix_cursor = Cursor::new(prefix.as_ref());
             let sig = prefix_cursor.read_bytes(4)?;
             if sig != *b"SNOD" {
@@ -620,9 +626,13 @@ impl Group {
             }
             prefix_cursor.skip(1)?;
             let num_symbols = prefix_cursor.read_u16_le()?;
+            if let Some(max_symbols) = max_symbols {
+                btree_v1::validate_entry_count("symbol table", num_symbols, max_symbols)?;
+            }
             let node_len =
                 8 + usize::from(num_symbols) * (2 * usize::from(self.offset_size()) + 4 + 4 + 16);
-            let bytes = self.context.read_range(*snod_address, node_len)?;
+            visited.insert(snod_address, node_len as u64, "symbol table")?;
+            let bytes = self.context.read_range(snod_address, node_len)?;
             let mut cursor = Cursor::new(bytes.as_ref());
             let snod = crate::symbol_table::SymbolTableNode::parse(
                 &mut cursor,
